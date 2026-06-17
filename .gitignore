@@ -1,0 +1,22 @@
+.env
+venv/
+.venv/
+.claude/
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+venv
+certs.sh
+frontend/node_modules
+frontend/build
+.idea/
+.logs/
+.cloudflared-tunnel.log
+.cloudflared-tunnel.json
+
+# AI-agent
+.claude
+.agents
+skills-lock.json
+CLAUDE.md
