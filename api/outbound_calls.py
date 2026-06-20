@@ -13,6 +13,7 @@ from typing import Optional
 from db.database import SessionLocal
 from db.models import CallMetadata
 from db.telephonic_report_storage import upsert_from_call_initiated
+from api.livekit_room import call_in_progress, ensure_room_and_dispatch
 from api.smartflo_client import get_smartflo_client
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,7 @@ async def initiate_outbound_call(
     customer_name: str,
     phone_number: str,
     *,
-    agent_dispatch_delay: float = 5.0,
+    agent_dispatch_delay: float | None = None,
     wait_for_completion: bool = False,
     max_call_duration: int = 600,
 ) -> dict:
@@ -84,6 +85,12 @@ async def initiate_outbound_call(
     """
     phone_normalized = normalize_phone(phone_number)
     room_name = f"call-{phone_normalized}"
+    if agent_dispatch_delay is None:
+        delay_raw = (os.getenv("SMARTFLO_AGENT_DISPATCH_DELAY") or "2").strip()
+        try:
+            agent_dispatch_delay = float(delay_raw)
+        except ValueError:
+            agent_dispatch_delay = 2.0
     result: dict = {
         "success": False,
         "room_name": room_name,
@@ -94,6 +101,13 @@ async def initiate_outbound_call(
 
     if not phone_normalized:
         result["message"] = "Invalid phone number"
+        return result
+
+    if call_in_progress(room_name):
+        result["success"] = True
+        result["message"] = "Call already in progress — room not recreated"
+        result["final_status"] = "calling"
+        logger.info("Skipping duplicate outbound dial for %s (already in progress)", room_name)
         return result
 
     try:
@@ -114,34 +128,20 @@ async def initiate_outbound_call(
         from livekit import api as livekit_api
 
         lk_url = os.getenv("LIVEKIT_URL", "").replace("wss://", "https://")
-        lk_meta = json.dumps({
-            "customer_phone": phone_normalized,
-            "customer_name": customer_name,
-            "agreement_no": agreement_no,
-        })
 
         async with livekit_api.LiveKitAPI(
             url=lk_url,
             api_key=os.getenv("LIVEKIT_API_KEY", ""),
             api_secret=os.getenv("LIVEKIT_API_SECRET", ""),
         ) as lk:
-            try:
-                await lk.room.delete_room(livekit_api.DeleteRoomRequest(room=room_name))
-            except Exception:
-                pass
-
-            await lk.room.create_room(livekit_api.CreateRoomRequest(
-                name=room_name,
-                empty_timeout=300,
-                metadata=lk_meta,
-            ))
-
-            await lk.agent_dispatch.create_dispatch(
-                livekit_api.CreateAgentDispatchRequest(
-                    agent_name="LTFS_SurveyAgent-Soma",
-                    room=room_name,
-                    metadata=lk_meta,
-                )
+            await ensure_room_and_dispatch(
+                lk,
+                room_name=room_name,
+                metadata={
+                    "customer_phone": phone_normalized,
+                    "customer_name": customer_name,
+                    "agreement_no": agreement_no,
+                },
             )
 
         await asyncio.sleep(agent_dispatch_delay)

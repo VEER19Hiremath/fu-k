@@ -95,8 +95,9 @@ echo -e "Agent PID: ${AGENT_PID}"
 # Wait for agent to register
 sleep 3
 
-# ---- Step 4: Start API Server (serves frontend + API + WebSocket bridge) ----
-echo -e "\n${GREEN}[4/4] Starting API Server on port 8000...${NC}"
+# ---- Step 4: Start API Server (reads PORT from .env, default 8000) ----
+API_PORT=$($PYTHON -c "import os; from dotenv import load_dotenv; load_dotenv(); print(os.getenv('PORT','8000'))")
+echo -e "\n${GREEN}[4/4] Starting API Server on port ${API_PORT}...${NC}"
 cd "$PROJECT_ROOT"
 $PYTHON api/main.py &
 API_PID=$!
@@ -107,13 +108,13 @@ sleep 2
 echo -e "\n${CYAN}============================================${NC}"
 echo -e "${GREEN}  All services running!${NC}"
 echo -e "${CYAN}============================================${NC}"
-echo -e "  Local URL:  ${GREEN}http://localhost:8000${NC}"
+echo -e "  Local URL:  ${GREEN}http://localhost:${API_PORT}${NC}"
 
 # ---- Optional: Start ngrok ----
 if [ "$1" = "--ngrok" ]; then
     if command -v ngrok &>/dev/null; then
         echo -e "\n${GREEN}Starting ngrok tunnel...${NC}"
-        ngrok http 8000 --log=stdout > /tmp/ngrok.log 2>&1 &
+        ngrok http "$API_PORT" --log=stdout > /tmp/ngrok.log 2>&1 &
         NGROK_PID=$!
 
         # Wait for ngrok to start and extract URL

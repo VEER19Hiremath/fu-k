@@ -284,6 +284,14 @@ async def update_call_context(request: CallContextRequest, db: Session = Depends
 
     # ORM upsert for CallMetadata
     call_meta = db.query(CallMetadata).get(room_name)
+    if call_meta and call_meta.call_status in ("pending", "calling", "active"):
+        return {
+            "success": True,
+            "room_name": room_name,
+            "agreement_no": agreement_no or call_meta.agreement_no,
+            "already_in_progress": True,
+        }
+
     if not call_meta:
         call_meta = CallMetadata(call_id=room_name, call_count=0)
         db.add(call_meta)
@@ -299,35 +307,23 @@ async def update_call_context(request: CallContextRequest, db: Session = Depends
 
     # LiveKit Dispatch
     from livekit import api as livekit_api
+    from api.livekit_room import ensure_room_and_dispatch
+
     lk_url = os.getenv("LIVEKIT_URL", "").replace("wss://", "https://")
-    metadata = json.dumps({
-        "customer_phone": phone_normalized,
-        "customer_name": request.customer_name,
-        "agreement_no": agreement_no,
-    })
 
     async with livekit_api.LiveKitAPI(
             url=lk_url,
             api_key=os.getenv("LIVEKIT_API_KEY", ""),
             api_secret=os.getenv("LIVEKIT_API_SECRET", ""),
     ) as lk:
-        try:
-            await lk.room.delete_room(livekit_api.DeleteRoomRequest(room=room_name))
-        except Exception:
-            pass
-
-        await lk.room.create_room(livekit_api.CreateRoomRequest(
-            name=room_name,
-            empty_timeout=300,
-            metadata=metadata,
-        ))
-
-        await lk.agent_dispatch.create_dispatch(
-            livekit_api.CreateAgentDispatchRequest(
-                agent_name="LTFS_SurveyAgent-Soma",
-                room=room_name,
-                metadata=metadata,
-            )
+        await ensure_room_and_dispatch(
+            lk,
+            room_name=room_name,
+            metadata={
+                "customer_phone": phone_normalized,
+                "customer_name": request.customer_name,
+                "agreement_no": agreement_no,
+            },
         )
 
     return {"success": True, "room_name": room_name, "agreement_no": agreement_no}

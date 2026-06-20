@@ -59,6 +59,32 @@ def _to_numeric(v: Any) -> Optional[float]:
         return None
 
 
+def _coerce_bool_field(value: Any) -> Optional[bool]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"yes", "y", "true", "1", "हाँ", "हां", "जी"}:
+        return True
+    if text in {"no", "n", "false", "0", "ना", "नहीं"}:
+        return False
+    return None
+
+
+def _coerce_yes_no_str(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    text = str(value).strip().lower()
+    if text in {"yes", "y", "true", "1", "हाँ", "हां"}:
+        return "yes"
+    if text in {"no", "n", "false", "0", "ना", "नहीं"}:
+        return "no"
+    return str(value).strip()[:20] or None
+
+
 def _coerce_payment_date(value: Any) -> Optional[date]:
     """Normalize agent/session payment dates (e.g. dd-mm-yyyy) to a DB date."""
     if value is None or value == "":
@@ -176,6 +202,10 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
     if not data:
         return
 
+    if data.get("is_console") or call_id in ("console", "console-room"):
+        logger.info("Skipping DB persist for console session %s", call_id)
+        return
+
     call_connectivity = data.get("call_connectivity", "not_connected")
     call_answered = data.get("call_answered", False)
     ano = agreement_no or data.get("agreement_no")
@@ -260,8 +290,8 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
             # Identity & loan
             identity_val = str(data.get("identity_confirmed") or "").upper()
             feedback.identity_confirmed = identity_val == "YES"
-            feedback.loan_taken = data.get("loan_taken") is True
-            feedback.last_month_payment = data.get("last_month_payment")
+            feedback.loan_taken = _coerce_bool_field(data.get("loan_taken"))
+            feedback.last_month_payment = _coerce_bool_field(data.get("last_month_payment"))
 
             # Payment details
             feedback.payee = payment.get("payee") or data.get("payee")
@@ -287,10 +317,10 @@ def _persist_feedback_to_db_sync(call_id: str, agreement_no: Optional[str] = Non
             feedback.fe_online_payment_to = (
                 payment.get("fe_online_payment_to") or data.get("fe_online_payment_to")
             )
-            feedback.fe_cash_receipt_provided = (
-                payment.get("fe_cash_receipt_provided") is True
+            feedback.fe_cash_receipt_provided = _coerce_yes_no_str(
+                payment.get("fe_cash_receipt_provided")
                 if "fe_cash_receipt_provided" in payment
-                else data.get("fe_cash_receipt_provided") is True
+                else data.get("fe_cash_receipt_provided")
             )
 
             # Survey outcome

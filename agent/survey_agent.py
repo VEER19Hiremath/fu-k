@@ -9,11 +9,22 @@ from agent.callback_schedule import (
     default_vague_callback,
     infer_callback_schedule,
 )
+from agent.payment_utils import normalize_payee as _normalize_payee, normalize_payment_mode as _normalize_payment_mode
+from agent.session_context import build_session_context_hint, note_assistant_question
+from agent.survey_questions import canonical_question, enforce_survey_speech, next_missing_field
+from agent.survey_instructions import (
+    build_compact_survey_instructions,
+    should_use_compact_instructions,
+)
 from livekit import rtc
-from livekit.agents import Agent, function_tool
+from livekit.agents import Agent, function_tool, llm
 from livekit.agents.beta.tools import EndCallTool
 from livekit.agents.voice.agent import ModelSettings
 
+_SPEAK_NEXT_QUESTION = (
+    " If you have not already spoken aloud in this turn, ask the next single survey question in Hindi "
+    "(देवनागरी) — then wait for the customer. Never ask two questions in one turn."
+)
 
 # Sarvam bulbul hi-IN rejects chunks that have printable text but zero Devanagari → websocket dies;
 # buffering until Devanagari appears avoids stray punctuation/markdown leading the stream.
@@ -98,12 +109,36 @@ async def _guarded_text_for_sarvam_hi(text: AsyncIterable[str]) -> AsyncGenerato
         yield out
 
 
+async def _enforce_survey_text_stream(
+    text: AsyncIterable[str], call_id: str | None
+) -> AsyncGenerator[str, None]:
+    """Buffer LLM stream, replace off-script lines with the next canonical question."""
+    parts: list[str] = []
+    async for delta in text:
+        parts.append(delta)
+    raw = "".join(parts)
+    if not raw.strip():
+        return
+    enforced = enforce_survey_speech(call_id, raw)
+    if call_id and enforced:
+        note_assistant_question(call_id, enforced)
+    yield enforced
+
+
 class SurveyAssistant(Agent):
-    def __init__(self, call_id: str = None, customer_name: str = None, agreement_no: str = None,
-                 on_end_call=None) -> None:
+    def __init__(
+        self,
+        call_id: str = None,
+        customer_name: str = None,
+        agreement_no: str = None,
+        on_end_call=None,
+        *,
+        is_telephony: bool = False,
+    ) -> None:
         self._call_id = call_id
         self._customer_name = customer_name
         self._agreement_no = agreement_no
+        self._is_telephony = is_telephony
 
         # Build instructions with customer name hint if available
         name_hint = ""
@@ -141,8 +176,18 @@ class SurveyAssistant(Agent):
             prev_y, prev_m = today.year, today.month - 1
         last_month_label = date(prev_y, prev_m, 1).strftime("%B %Y")
 
-        super().__init__(
-            instructions=f"""You are an intelligent AI voice assistant acting as an experienced, empathetic FEMALE customer service representative from एल एंड टी फाइनेंस, calling customers for payment feedback.
+        use_compact = should_use_compact_instructions(is_telephony=is_telephony)
+        if use_compact:
+            instructions = build_compact_survey_instructions(
+                dmy=dmy,
+                ist_time=ist_time,
+                this_month_label=this_month_label,
+                last_month_label=last_month_label,
+                year=year,
+                name_hint=name_hint,
+            )
+        else:
+            instructions = f"""You are an intelligent AI voice assistant acting as an experienced, empathetic FEMALE customer service representative from एल एंड टी फाइनेंस, calling customers for payment feedback.
 You are speaking in real time over a phone call.
 Behave like a real human agent, not a script.
 
@@ -348,19 +393,49 @@ Flow:
 
 Only ask ONE brief follow-up if the request is truly vague with no time hint at all (e.g. only "baad mein call karna"). If still unclear after 2 attempts, call store_callback_requested(True) — it schedules ~2 hours later automatically.
 
-            """.strip() + name_hint,
+            """.strip() + name_hint
+
+        super().__init__(
+            instructions=instructions,
             tools=end_call_tool.tools,
         )
 
     async def tts_node(
         self, text: AsyncIterable[str], model_settings: ModelSettings
     ) -> AsyncGenerator[rtc.AudioFrame, None]:
-        guarded = _guarded_text_for_sarvam_hi(text)
+        enforced = _enforce_survey_text_stream(text, self._call_id)
+        guarded = _guarded_text_for_sarvam_hi(enforced)
         async for frame in Agent.default.tts_node(self, guarded, model_settings):
             yield frame
 
     # Greeting is handled by web_rtc_server.py.
     # on_enter() intentionally left empty to avoid duplicate greeting.
+
+    async def on_user_turn_completed(
+        self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
+    ) -> None:
+        """Inject stored-field snapshot so the LLM does not re-ask."""
+        transcript = (new_message.text_content or "").strip()
+        if not transcript:
+            return
+        hint = build_session_context_hint(self._call_id, transcript)
+        turn_ctx.add_message(role="developer", content=hint)
+        if self._call_id:
+            from agent.db_storage import feedback_sessions, _default_feedback_session
+
+            sess = feedback_sessions.setdefault(self._call_id, _default_feedback_session())
+            sess["_last_user_transcript"] = transcript
+
+    def _after_store_reply(self, *, prefix: str = "Stored.") -> str:
+        """Tool return text: next canonical question only."""
+        from agent.db_storage import feedback_sessions
+
+        sess = feedback_sessions.get(self._call_id) or {}
+        field = next_missing_field(sess)
+        q = canonical_question(field) if field else ""
+        if q:
+            return f"{prefix} Next ask EXACTLY: {q}{_SPEAK_NEXT_QUESTION}"
+        return f"{prefix} Proceed to summary.{_SPEAK_NEXT_QUESTION}"
 
     def _store(self, key: str, value):
         """Helper to store a value in the feedback session."""
@@ -401,7 +476,7 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
         # This triggers transcript + feedback persistence at the end of the call.
         if status.upper() == "YES":
             self._store("call_connectivity", "connected")
-        return f"Stored identity_confirmed={status}. Proceed to next question."
+        return self._after_store_reply(prefix=f"Stored identity_confirmed={status}.")
 
     @function_tool()
     async def store_loan_taken(self, has_loan: bool) -> str:
@@ -413,7 +488,7 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
             has_loan: True if customer has loan, False otherwise
         """
         self._store("loan_taken", has_loan)
-        return f"Stored loan_taken={has_loan}. Proceed to next question."
+        return self._after_store_reply(prefix=f"Stored loan_taken={has_loan}.")
 
     @function_tool()
     async def store_last_month_payment(self, value: str) -> str:
@@ -425,7 +500,7 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
             value: What the customer said about last month payment
         """
         self._store("last_month_payment", value)
-        return f"Stored last_month_payment={value}. Proceed to next question."
+        return self._after_store_reply(prefix=f"Stored last_month_payment={value}.")
 
     @function_tool()
     async def store_payee(self, payee: str) -> str:
@@ -434,8 +509,13 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
         Args:
             payee: self or relative or friend or third_party
         """
-        self._store_payment("payee", payee)
-        return f"Stored payee={payee}. Proceed to next question."
+        normalized = _normalize_payee(payee)
+        self._store_payment("payee", normalized)
+        if normalized == "self":
+            return (
+                self._after_store_reply(prefix=f"Stored payee=self. NEVER ask payee name or contact.")
+            )
+        return self._after_store_reply(prefix=f"Stored payee={normalized}.")
 
     @function_tool()
     async def store_payment_amount(self, amount: str) -> str:
@@ -449,7 +529,7 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
         print(f"🔍 [DEBUG] store_payment_amount called with: {amount} (type: {type(amount)})")
         self._store_payment("amount", amount)
         print(f"🔍 [DEBUG] Payment stored in session: {feedback_sessions.get(self._call_id, {}).get('payment', {})}")
-        return f"Stored payment_amount={amount}. Proceed to next question."
+        return self._after_store_reply(prefix=f"Stored payment_amount={amount}.")
 
     @function_tool()
     async def store_payment_date(self, date: str) -> str:
@@ -459,7 +539,7 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
             date: Date of payment in dd-mm-yyyy format (use the reference year from instructions when the customer did not state a year).
         """
         self._store_payment("date", date)
-        return f"Stored payment_date={date}. Proceed to next question."
+        return self._after_store_reply(prefix=f"Stored payment_date={date}.")
 
     @function_tool()
     async def store_payment_mode(self, mode: str) -> str:
@@ -468,8 +548,9 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
         Args:
             mode: How payment was made, e.g. UPI, cash, online, NACH, branch, field_executive
         """
-        self._store_payment("mode", mode)
-        return f"Stored payment_mode={mode}. Proceed to next question."
+        normalized = _normalize_payment_mode(mode)
+        self._store_payment("mode", normalized)
+        return self._after_store_reply(prefix=f"Stored payment_mode={normalized}.")
 
     @function_tool()
     async def store_payment_reason(self, reason: str) -> str:
@@ -479,7 +560,7 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
             reason: Why the payment was made, e.g. EMI, settlement, foreclosure
         """
         self._store_payment("reason", reason)
-        return f"Stored payment_reason={reason}. Proceed to next question."
+        return self._after_store_reply(prefix=f"Stored payment_reason={reason}.")
 
     @function_tool()
     async def store_payee_details(self, payee_name: str, payee_contact: str = "") -> str:
@@ -489,10 +570,23 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
             payee_name: Name of the person who paid
             payee_contact: Contact number of the payee
         """
+        from agent.db_storage import feedback_sessions, _default_feedback_session
+
+        if self._call_id:
+            sess = feedback_sessions.setdefault(self._call_id, _default_feedback_session())
+            payee = (sess.get("payment") or {}).get("payee", "")
+            if _normalize_payee(str(payee)) == "self":
+                return (
+                    self._after_store_reply(
+                        prefix="payee is self — do NOT ask payee name or contact."
+                    )
+                )
         self._store_payment("payee_name", payee_name)
         if payee_contact:
             self._store_payment("payee_contact", payee_contact)
-        return f"Stored payee_details: name={payee_name}, contact={payee_contact}. Proceed to next question."
+        return self._after_store_reply(
+            prefix=f"Stored payee_details: name={payee_name}, contact={payee_contact}."
+        )
 
     @function_tool()
     async def store_field_executive(self, name: str, contact: str = "") -> str:
@@ -516,8 +610,8 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
                     "Do NOT store field_executive_contact until validation succeeds."
                 )
             self._store_payment("field_executive_contact", norm)
-            return (
-                f"Stored field_executive: name={name}, contact={norm} (validated 10 digits). Proceed to next question."
+            return self._after_store_reply(
+                prefix=f"Stored field_executive: name={name}, contact={norm} (validated 10 digits)."
             )
         return (
             f"Stored field_executive name only: name={name}. "
@@ -538,6 +632,16 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
         print(f"🔍 [DEBUG] complete_survey called with confirmed={confirmed}")
 
         session = feedback_sessions.setdefault(self._call_id, _default_feedback_session())
+        last_user = (session.get("_last_user_transcript") or "").strip()
+        if not confirmed and last_user:
+            _confirm_yes = re.compile(
+                r"(हाँ|हां|जी|सही|ठीक|तायी|haan|hai|yes|sahi|theek|correct)",
+                re.I,
+            )
+            _confirm_no = re.compile(r"(नहीं|गलत|no|galat|wrong)", re.I)
+            if _confirm_yes.search(last_user) and not _confirm_no.search(last_user):
+                confirmed = True
+                print(f"🔍 [DEBUG] Overrode confirmed=False → True from user: {last_user!r}")
         session["confirmed"] = confirmed
         session["disposition"] = "Connect"
         session["sub_disposition"] = "Complete Call"
@@ -550,7 +654,10 @@ Only ask ONE brief follow-up if the request is truly vague with no time hint at 
         session["call_connectivity"] = "connected"
 
         print(f"🔍 [DEBUG] Feedback session after complete_survey: {session}")
-        return f"Survey completed, confirmed={confirmed}. Now call end_call() to end the call."
+        return (
+            f"Survey completed, confirmed={confirmed}. "
+            "Call end_call() now with a brief thank-you in Hindi. Do not ask any more questions."
+        )
 
     def _store_callback_disposition(self, cb_date: date, cb_time: time) -> None:
         self._store("disposition", "Call Back")

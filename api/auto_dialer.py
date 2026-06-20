@@ -173,35 +173,27 @@ async def _call_one_customer(
 
             # ── STEP 2: Dispatch LiveKit Agent ────────────────────────────────
             from livekit import api as livekit_api
+            from api.livekit_room import call_in_progress, ensure_room_and_dispatch
+
+            if call_in_progress(room_name):
+                logger.info("Auto-dialer: skipping %s — call already in progress", room_name)
+                return
+
             lk_url = os.getenv("LIVEKIT_URL", "").replace("wss://", "https://")
-            lk_meta = json.dumps({
-                "customer_phone": phone_normalized,
-                "customer_name": customer_name,
-                "agreement_no": agreement_no,
-            })
 
             async with livekit_api.LiveKitAPI(
                     url=lk_url,
                     api_key=os.getenv("LIVEKIT_API_KEY", ""),
                     api_secret=os.getenv("LIVEKIT_API_SECRET", ""),
             ) as lk:
-                try:
-                    await lk.room.delete_room(livekit_api.DeleteRoomRequest(room=room_name))
-                except Exception:
-                    pass
-
-                await lk.room.create_room(livekit_api.CreateRoomRequest(
-                    name=room_name,
-                    empty_timeout=300,
-                    metadata=lk_meta,
-                ))
-
-                await lk.agent_dispatch.create_dispatch(
-                    livekit_api.CreateAgentDispatchRequest(
-                        agent_name="LTFS_SurveyAgent-Soma",
-                        room=room_name,
-                        metadata=lk_meta,
-                    )
+                await ensure_room_and_dispatch(
+                    lk,
+                    room_name=room_name,
+                    metadata={
+                        "customer_phone": phone_normalized,
+                        "customer_name": customer_name,
+                        "agreement_no": agreement_no,
+                    },
                 )
 
             # Wait for agent to fully connect to the room before triggering SmartFlo.

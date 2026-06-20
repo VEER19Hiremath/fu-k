@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
+import os
+import re
+from collections import Counter
 from typing import Any
 from urllib.parse import urlparse, urlunparse
+
+_DIGIT_FRAGMENT_RE = re.compile(
+    r"\d|[०-९]|"
+    r"डबल|ट्रिपल|दबल|दो|तीन|चार|पांच|पाँच|छह|सात|आठ|नौ|एक|शून्य|जीरो|"
+    r"वन|टू|थ्री|फोर|फाइव|फुर|फोथ|फोर्ज|फूर्ज|सिक्स|सेवन|एट|नाइन|नाइं|"
+    r"डबल|ट्रिपल|हज़ार|हजार|लाख|करोड़|रूपे|रुपये|रुपया",
+    re.IGNORECASE,
+)
 
 
 class WSTranscriptError(Exception):
@@ -44,6 +55,84 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
     if text in {"0", "false", "no", "n", "interim", "partial"}:
         return False
     return default
+
+
+def _bare_text_as_final() -> bool:
+    """When the ASR sends only ``text`` with no ``is_final`` / ``event``, treat as final utterance."""
+    return (os.getenv("ASR_BARE_TEXT_AS_FINAL") or "1").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_spurious_transcript(text: str) -> bool:
+    """Detect ASR echo loops and repetition hallucinations on silence or TTS bleed."""
+    t = (text or "").strip()
+    if not t:
+        return True
+
+    words = t.split()
+    if len(words) >= 4:
+        top_count = Counter(words).most_common(1)[0][1]
+        if top_count / len(words) >= 0.55:
+            return True
+        if len(words) >= 12 and len(set(words)) / len(words) < 0.35:
+            return True
+
+    if len(t) > 250 and len(words) > 15:
+        if len(set(words)) / len(words) < 0.35:
+            return True
+
+    # Phone echo often produces glued repetitions without spaces (e.g. पाइपाइपाइ…).
+    compact = t.replace(" ", "")
+    if len(compact) >= 12:
+        if len(set(compact)) / len(compact) < 0.28:
+            return True
+        for width in range(2, min(10, len(compact) // 3)):
+            chunk = compact[:width]
+            if compact.count(chunk) >= 4 and len(chunk) * compact.count(chunk) >= len(compact) * 0.5:
+                return True
+
+    return False
+
+
+_SHORT_HINDI_ACKS = frozenset(
+    {
+        "हाँ",
+        "हां",
+        "जी",
+        "नहीं",
+        "ना",
+        "ठीक",
+        "हम्म",
+        "अलो",
+        "हेलो",
+        "हां जी",
+        "जी हां",
+        "जी हाँ",
+        "yes",
+        "no",
+    }
+)
+
+
+def is_digit_or_amount_fragment(text: str) -> bool:
+    """Phone numbers and amounts are often spoken in short ASR chunks on telephony."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if re.search(r"\d", t):
+        return True
+    return bool(_DIGIT_FRAGMENT_RE.search(t))
+
+
+def is_unlikely_phone_turn(text: str) -> bool:
+    """Drop only ultra-short non-digit echo crumbs — never block digits or brief acks."""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if t.lower() in _SHORT_HINDI_ACKS or t in _SHORT_HINDI_ACKS:
+        return False
+    if is_digit_or_amount_fragment(t):
+        return False
+    return len(t) < 4
 
 
 def extract_transcript(payload: Any) -> list[tuple[str, bool]]:
@@ -90,6 +179,14 @@ def extract_transcript(payload: Any) -> list[tuple[str, bool]]:
             if explicit_final is None and isinstance(event, str):
                 # Avoid treating streaming `text` as final when event hints interim.
                 is_final = event.strip().lower() not in {"partial", "interim"}
+            elif explicit_final is None:
+                # Streaming payloads use chunk_text; bare text-only messages are usually
+                # one utterance per message on our ASR (set ASR_BARE_TEXT_AS_FINAL=0 for
+                # servers that stream bare text without flags).
+                if payload.get("chunk_text"):
+                    is_final = False
+                else:
+                    is_final = _bare_text_as_final()
             else:
                 is_final = _coerce_bool(explicit_final, default=True)
             out.append((str(payload[key]).strip(), is_final))
@@ -102,10 +199,11 @@ def extract_transcript(payload: Any) -> list[tuple[str, bool]]:
     if "alternatives" in payload and isinstance(payload["alternatives"], list):
         for alt in payload["alternatives"]:
             if isinstance(alt, dict) and alt.get("text"):
+                alt_final = alt.get("final", alt.get("is_final"))
                 out.append(
                     (
                         str(alt["text"]).strip(),
-                        _coerce_bool(alt.get("final", alt.get("is_final", True)), default=True),
+                        _coerce_bool(alt_final, default=alt_final is not None),
                     )
                 )
 

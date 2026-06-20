@@ -7,12 +7,22 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Generic, Optional, TypeVar
 
 import aiohttp
 
-from agent.ws_transcript_utils import WSTranscriptError, extract_transcript, resolve_ws_url
+from livekit.agents.metrics import STTMetrics
+from livekit.agents.metrics.base import Metadata
+
+from agent.ws_transcript_utils import (
+    WSTranscriptError,
+    extract_transcript,
+    is_digit_or_amount_fragment,
+    is_spurious_transcript,
+    is_unlikely_phone_turn,
+    resolve_ws_url,
+)
 from livekit import rtc
 from livekit.agents import (
     DEFAULT_API_CONNECT_OPTIONS,
@@ -29,6 +39,68 @@ from livekit.agents.utils import AudioBuffer, is_given
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+
+@dataclass
+class AsrLatencySample:
+    """One measured ASR round-trip for a final transcript."""
+
+    final_rtt_ms: float
+    ttft_ms: Optional[float]
+    utterance_ms: Optional[float]
+    audio_duration_s: float
+    text_chars: int
+    merged_fragments: int = 1
+
+
+@dataclass
+class AsrSessionStats:
+    """Aggregated ASR latency + filter counters for end-of-call reports."""
+
+    samples: list[AsrLatencySample] = field(default_factory=list)
+    dropped_spurious: int = 0
+    dropped_short: int = 0
+    suppressed_while_muted: int = 0
+
+    def record_sample(self, sample: AsrLatencySample) -> None:
+        self.samples.append(sample)
+
+    def summary(self) -> dict[str, Any]:
+        finals = [s.final_rtt_ms for s in self.samples if s.final_rtt_ms > 0]
+        ttfts = [s.ttft_ms for s in self.samples if s.ttft_ms is not None and s.ttft_ms > 0]
+        utterances = [s.utterance_ms for s in self.samples if s.utterance_ms is not None and s.utterance_ms > 0]
+        return {
+            "final_count": len(self.samples),
+            "final_rtt_ms": {
+                "min": round(min(finals), 1) if finals else None,
+                "max": round(max(finals), 1) if finals else None,
+                "avg": round(sum(finals) / len(finals), 1) if finals else None,
+            },
+            "ttft_ms": {
+                "min": round(min(ttfts), 1) if ttfts else None,
+                "max": round(max(ttfts), 1) if ttfts else None,
+                "avg": round(sum(ttfts) / len(ttfts), 1) if ttfts else None,
+            },
+            "utterance_ms": {
+                "min": round(min(utterances), 1) if utterances else None,
+                "max": round(max(utterances), 1) if utterances else None,
+                "avg": round(sum(utterances) / len(utterances), 1) if utterances else None,
+            },
+            "dropped_spurious": self.dropped_spurious,
+            "dropped_short": self.dropped_short,
+            "suppressed_while_muted": self.suppressed_while_muted,
+            "samples": [
+                {
+                    "final_rtt_ms": s.final_rtt_ms,
+                    "ttft_ms": s.ttft_ms,
+                    "utterance_ms": s.utterance_ms,
+                    "audio_duration_s": round(s.audio_duration_s, 3),
+                    "text_chars": s.text_chars,
+                    "merged_fragments": s.merged_fragments,
+                }
+                for s in self.samples
+            ],
+        }
 
 
 class _PeriodicCollector(Generic[T]):
@@ -147,9 +219,10 @@ class WSTranscribeSTT(stt.STT):
             interim_results=interim_results,
             start_message=resolved_start,
             flush_message=resolved_flush,
-            chunk_ms=max(20, int(chunk_ms or _env_int("STT_WS_CHUNK_MS", 50))),
+            chunk_ms=max(20, int(chunk_ms or _env_int("STT_WS_CHUNK_MS", 30))),
         )
         self._session = http_session
+        self.asr_stats = AsrSessionStats()
         logger.info(
             "WSTranscribeSTT init: url=%s sample_rate=%s language=%s interim=%s",
             self._opts.url,
@@ -244,10 +317,97 @@ class WSTranscribeSpeechStream(stt.SpeechStream):
         self._language = language
         self._speaking = False
         self._request_id = utils.shortuuid()
+        self._latest_interim: str = ""
         self._audio_duration_collector = _PeriodicCollector(
             callback=self._on_audio_duration_report,
             duration=5.0,
         )
+        self._asr_first_audio_mono: float | None = None
+        self._asr_last_audio_mono: float | None = None
+        self._asr_first_transcript_mono: float | None = None
+        self._asr_utterance_audio_s: float = 0.0
+        self._asr_tracking_audio: bool = False
+        self._asr_merged_fragments: int = 1
+
+    def _asr_stats(self) -> AsrSessionStats:
+        stt = self._stt
+        if not hasattr(stt, "asr_stats"):
+            stt.asr_stats = AsrSessionStats()
+        return stt.asr_stats
+
+    def _note_audio_sent(self, frame_duration_s: float) -> None:
+        now = time.monotonic()
+        if not self._asr_tracking_audio:
+            self._asr_tracking_audio = True
+            self._asr_first_audio_mono = now
+            self._asr_first_transcript_mono = None
+            self._asr_utterance_audio_s = 0.0
+            self._asr_merged_fragments = 1
+        self._asr_last_audio_mono = now
+        self._asr_utterance_audio_s += frame_duration_s
+
+    def _note_interim_transcript(self) -> None:
+        if self._asr_first_transcript_mono is None:
+            self._asr_first_transcript_mono = time.monotonic()
+
+    def _reset_asr_utterance(self) -> None:
+        self._asr_tracking_audio = False
+        self._asr_first_audio_mono = None
+        self._asr_last_audio_mono = None
+        self._asr_first_transcript_mono = None
+        self._asr_utterance_audio_s = 0.0
+        self._asr_merged_fragments = 1
+
+    def _emit_asr_metrics(self, text: str) -> None:
+        """Emit LiveKit STTMetrics with measured ASR RTT (final transcript)."""
+        now = time.monotonic()
+        anchor = self._asr_last_audio_mono or self._asr_first_audio_mono
+        final_rtt_ms = max(0.0, (now - anchor) * 1000.0) if anchor else 0.0
+        ttft_ms: float | None = None
+        if self._asr_first_transcript_mono is not None and self._asr_first_audio_mono is not None:
+            ttft_ms = max(0.0, (self._asr_first_transcript_mono - self._asr_first_audio_mono) * 1000.0)
+        utterance_ms: float | None = None
+        if self._asr_first_audio_mono is not None:
+            utterance_ms = max(0.0, (now - self._asr_first_audio_mono) * 1000.0)
+
+        sample = AsrLatencySample(
+            final_rtt_ms=round(final_rtt_ms, 1),
+            ttft_ms=round(ttft_ms, 1) if ttft_ms is not None else None,
+            utterance_ms=round(utterance_ms, 1) if utterance_ms is not None else None,
+            audio_duration_s=self._asr_utterance_audio_s,
+            text_chars=len(text or ""),
+            merged_fragments=self._asr_merged_fragments,
+        )
+        self._asr_stats().record_sample(sample)
+
+        try:
+            self._stt.emit(
+                "metrics_collected",
+                STTMetrics(
+                    request_id=self._request_id,
+                    timestamp=time.time(),
+                    duration=final_rtt_ms / 1000.0,
+                    label=self._stt._label,
+                    audio_duration=self._asr_utterance_audio_s,
+                    streamed=True,
+                    metadata=Metadata(
+                        model_name=self._stt.model,
+                        model_provider=self._stt.provider,
+                    ),
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Failed to emit ASR STTMetrics: %s", exc)
+
+        logger.info(
+            "ASR RTT: final=%.0fms ttft=%s utterance=%sms audio=%.2fs chars=%s",
+            final_rtt_ms,
+            f"{ttft_ms:.0f}ms" if ttft_ms is not None else "—",
+            f"{utterance_ms:.0f}" if utterance_ms is not None else "—",
+            self._asr_utterance_audio_s,
+            len(text or ""),
+        )
+        self._reset_asr_utterance()
 
     def _on_audio_duration_report(self, duration: float) -> None:
         self._event_ch.send_nowait(
@@ -280,9 +440,11 @@ class WSTranscribeSpeechStream(stt.SpeechStream):
                         frames.extend(audio_bstream.flush())
                         if opts.flush_message:
                             await ws.send_str(opts.flush_message)
+                        self._finalize_pending_interim()
 
                     for frame in frames:
                         self._audio_duration_collector.push(frame.duration)
+                        self._note_audio_sent(frame.duration)
                         await ws.send_bytes(frame.data.tobytes())
             finally:
                 self._audio_duration_collector.flush()
@@ -324,10 +486,17 @@ class WSTranscribeSpeechStream(stt.SpeechStream):
         async with session.ws_connect(opts.url, timeout=timeout, heartbeat=20.0) as ws:
             await asyncio.gather(send_task(ws), recv_task(ws))
 
-    def _emit_transcript(self, text: str, is_final: bool) -> None:
-        if not text:
+    def _finalize_pending_interim(self) -> None:
+        """Promote the last interim to final when VAD flushes the STT buffer."""
+        if not self._latest_interim or not self._stt._opts.interim_results:
             return
+        text = self._latest_interim
+        self._latest_interim = ""
+        if is_spurious_transcript(text):
+            return
+        self._emit_final_text(text)
 
+    def _emit_final_text(self, text: str) -> None:
         if not self._speaking:
             self._speaking = True
             self._event_ch.send_nowait(
@@ -336,28 +505,179 @@ class WSTranscribeSpeechStream(stt.SpeechStream):
                     request_id=self._request_id,
                 )
             )
+        self._emit_asr_metrics(text)
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                request_id=self._request_id,
+                alternatives=[stt.SpeechData(language=self._language, text=text)],
+            )
+        )
+        if self._speaking:
+            self._speaking = False
+            self._event_ch.send_nowait(
+                stt.SpeechEvent(
+                    type=stt.SpeechEventType.END_OF_SPEECH,
+                    request_id=self._request_id,
+                )
+            )
+
+    def _emit_transcript(self, text: str, is_final: bool) -> None:
+        if not text:
+            return
+
+        if is_spurious_transcript(text):
+            self._asr_stats().dropped_spurious += 1
+            logger.debug(
+                "Dropped spurious STT (%s): %s",
+                "final" if is_final else "interim",
+                text[:80],
+            )
+            return
 
         if is_final or not self._stt._opts.interim_results:
+            self._latest_interim = ""
+            self._emit_final_text(text)
+            return
+
+        self._note_interim_transcript()
+        self._latest_interim = text
+        if not self._speaking:
+            self._speaking = True
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
-                    type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+                    type=stt.SpeechEventType.START_OF_SPEECH,
                     request_id=self._request_id,
-                    alternatives=[stt.SpeechData(language=self._language, text=text)],
                 )
             )
-            if self._speaking:
-                self._speaking = False
-                self._event_ch.send_nowait(
-                    stt.SpeechEvent(
-                        type=stt.SpeechEventType.END_OF_SPEECH,
-                        request_id=self._request_id,
-                    )
-                )
-        else:
-            self._event_ch.send_nowait(
-                stt.SpeechEvent(
-                    type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
-                    request_id=self._request_id,
-                    alternatives=[stt.SpeechData(language=self._language, text=text)],
-                )
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
+                request_id=self._request_id,
+                alternatives=[stt.SpeechData(language=self._language, text=text)],
             )
+        )
+
+
+class AgentAwareWSTranscribeSpeechStream(WSTranscribeSpeechStream):
+    """STT stream that can ignore mic input while the agent is speaking (TTS echo)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._merge_parts: list[str] = []
+        self._merge_task: asyncio.Task | None = None
+
+    def _merge_window_s(self) -> float:
+        try:
+            from agent.latency_config import stt_digit_merge_window_s
+
+            return max(0.3, stt_digit_merge_window_s())
+        except Exception:
+            raw = (os.getenv("TELEPHONY_STT_MERGE_WINDOW_S") or "1.0").strip()
+            try:
+                return max(0.5, float(raw))
+            except ValueError:
+                return 1.0
+
+    def _reject_short_finals(self) -> bool:
+        return getattr(self._stt, "reject_short_finals", False)
+
+    def _merge_digit_fragments(self) -> bool:
+        return getattr(self._stt, "merge_digit_fragments", False)
+
+    def _stt_suppressed(self) -> bool:
+        stt = self._stt
+        if getattr(stt, "suppress_input", False):
+            return True
+        return time.monotonic() < getattr(stt, "suppress_until", 0.0)
+
+    def _cancel_merge_task(self) -> None:
+        if self._merge_task and not self._merge_task.done():
+            self._merge_task.cancel()
+        self._merge_task = None
+
+    def _flush_merge(self) -> None:
+        self._cancel_merge_task()
+        if not self._merge_parts:
+            return
+        combined = " ".join(self._merge_parts).strip()
+        n_frag = len(self._merge_parts)
+        self._merge_parts = []
+        if combined:
+            self._asr_merged_fragments = n_frag
+            WSTranscribeSpeechStream._emit_transcript(self, combined, True)
+
+    def _schedule_merge_flush(self) -> None:
+        self._cancel_merge_task()
+
+        async def _wait_and_flush() -> None:
+            try:
+                await asyncio.sleep(self._merge_window_s())
+                self._flush_merge()
+            except asyncio.CancelledError:
+                pass
+
+        self._merge_task = asyncio.create_task(_wait_and_flush())
+
+    def _emit_transcript(self, text: str, is_final: bool) -> None:
+        if self._stt_suppressed():
+            self._asr_stats().suppressed_while_muted += 1
+            return
+        if not is_final:
+            super()._emit_transcript(text, is_final)
+            return
+
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+
+        if self._reject_short_finals() and is_unlikely_phone_turn(cleaned):
+            self._asr_stats().dropped_short += 1
+            logger.debug("Dropped short phone STT (final): %s", cleaned[:80])
+            return
+
+        if self._merge_digit_fragments() and is_digit_or_amount_fragment(cleaned):
+            self._merge_parts.append(cleaned)
+            self._asr_merged_fragments = len(self._merge_parts)
+            self._schedule_merge_flush()
+            return
+
+        if self._merge_parts:
+            self._merge_parts.append(cleaned)
+            self._asr_merged_fragments = len(self._merge_parts)
+            self._flush_merge()
+            return
+
+        super()._emit_transcript(cleaned, True)
+
+
+class AgentAwareWSTranscribeSTT(WSTranscribeSTT):
+    """Per-session STT with optional input suppression during agent TTS."""
+
+    def __init__(
+        self,
+        *args,
+        reject_short_finals: bool = False,
+        merge_digit_fragments: bool = False,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.suppress_input = False
+        self.suppress_until = 0.0
+        self.reject_short_finals = reject_short_finals
+        self.merge_digit_fragments = merge_digit_fragments
+        self.asr_stats = AsrSessionStats()
+
+    def latency_summary(self) -> dict[str, Any]:
+        return self.asr_stats.summary()
+
+    def stream(
+        self,
+        *,
+        language: NotGivenOr[str] = NOT_GIVEN,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> AgentAwareWSTranscribeSpeechStream:
+        lang = self._opts.language if not is_given(language) else str(language)
+        return AgentAwareWSTranscribeSpeechStream(
+            stt=self, language=lang, conn_options=conn_options
+        )

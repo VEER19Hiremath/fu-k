@@ -21,21 +21,24 @@ def filler_probability() -> float:
 
 
 def filler_debounce_s() -> float:
-    raw = os.getenv("LATENCY_FILLER_DEBOUNCE_S", "2.5").strip()
     try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return 2.5
+        from agent.latency_config import latency_filler_debounce_s
+
+        return latency_filler_debounce_s()
+    except Exception:
+        raw = os.getenv("LATENCY_FILLER_DEBOUNCE_S", "2.5").strip()
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 2.5
 
 
 def _default_phrases() -> list[str]:
-    # Short Devanagari backchannels (~0.25–1s TTS); rotated randomly.
+    # Ultra-short backchannels (~0.2–0.5s TTS) for low-latency mode.
     return [
-        "ठीक है।",
         "हम्म।",
-        "समझ गई।",
-        "सुन रही हूँ।",
-        "एक पल दीजिए।",
+        "ठीक।",
+        "जी।",
     ]
 
 

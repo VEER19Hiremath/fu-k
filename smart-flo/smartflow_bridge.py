@@ -154,6 +154,7 @@ class SmartfloLiveKitBridge:
 
 async def smartflo_websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+    logger.info("[BRIDGE] SmartFlo WebSocket connected from %s", websocket.client)
     bridge = None
     stream_finalized = False
     try:
@@ -178,8 +179,14 @@ async def smartflo_websocket_endpoint(websocket: WebSocket):
                     from_number=data.get("from") or start_data.get("from"),
                     to_number=data.get("to") or start_data.get("to")
                 )
+                logger.info(
+                    "[BRIDGE] SmartFlo stream start callSid=%s room=%s",
+                    start_data.get("callSid"),
+                    bridge.room_name,
+                )
                 bridge.ws = websocket
                 await bridge.setup_livekit()
+                logger.info("[BRIDGE] Joined LiveKit room %s as %s", bridge.room_name, f"smartflo-caller-{bridge.call_sid}")
                 _set_call_status_active(bridge.room_name)
                 upsert_from_stream_start(
                     call_sid=str(start_data.get("callSid") or ""),

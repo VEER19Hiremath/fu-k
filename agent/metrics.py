@@ -15,6 +15,8 @@ class TurnMetrics:
     turn_id: int
     started_at: datetime = field(default_factory=datetime.now)
     stt_ms: Optional[float] = None
+    stt_ttft_ms: Optional[float] = None
+    stt_audio_ms: Optional[float] = None
     eou_ms: Optional[float] = None
     llm_ttft_ms: Optional[float] = None
     llm_ms: Optional[float] = None
@@ -30,11 +32,32 @@ class TurnMetrics:
     def has_data(self) -> bool:
         return any([self.stt_ms, self.llm_ms, self.tts_ms])
 
+    def to_dict(self) -> dict:
+        return {
+            "turn_id": self.turn_id,
+            "started_at": self.started_at.isoformat(),
+            "stt_ms": self.stt_ms,
+            "stt_ttft_ms": self.stt_ttft_ms,
+            "stt_audio_ms": self.stt_audio_ms,
+            "eou_ms": self.eou_ms,
+            "llm_ttft_ms": self.llm_ttft_ms,
+            "llm_ms": self.llm_ms,
+            "llm_tokens": self.llm_tokens,
+            "tts_ttfb_ms": self.tts_ttfb_ms,
+            "tts_ms": self.tts_ms,
+            "tts_characters": self.tts_characters,
+            "total_ms": round(self.total_ms, 1) if self.total_ms else 0,
+        }
+
     def __str__(self) -> str:
         sep = "─" * 52
         rows = [f"\n📊 Turn {self.turn_id}  ({self.started_at.strftime('%H:%M:%S')})", sep]
         if self.stt_ms is not None:
-            rows.append(f"  STT              {self.stt_ms:>8.0f} ms")
+            rows.append(f"  STT (ASR RTT)    {self.stt_ms:>8.0f} ms")
+        if self.stt_ttft_ms is not None:
+            rows.append(f"  STT TTFT         {self.stt_ttft_ms:>8.0f} ms")
+        if self.stt_audio_ms is not None:
+            rows.append(f"  STT audio        {self.stt_audio_ms:>8.0f} ms")
         if self.eou_ms is not None:
             rows.append(f"  EOU Delay        {self.eou_ms:>8.0f} ms")
         if self.llm_ttft_ms is not None:
@@ -62,6 +85,13 @@ class ThresholdAlert:
 
     def __str__(self) -> str:
         return f"⚠️  {self.label}: {self.actual_ms:.0f}ms > {self.limit_ms:.0f}ms"
+
+    def to_dict(self) -> dict:
+        return {
+            "label": self.label,
+            "actual_ms": round(self.actual_ms, 1),
+            "limit_ms": self.limit_ms,
+        }
 
 
 class MetricsTracker:
@@ -98,6 +128,53 @@ class MetricsTracker:
             metrics.LLMMetrics: self._apply_llm,
             metrics.TTSMetrics: self._apply_tts,
             # metrics.VADMetrics: self._apply_vad,
+        }
+
+    @property
+    def turns(self) -> list[TurnMetrics]:
+        return list(self._turns.values())
+
+    def turns_with_data(self) -> list[TurnMetrics]:
+        return [t for t in self._turns.values() if t.has_data()]
+
+    @property
+    def alerts(self) -> list[ThresholdAlert]:
+        return list(self._alerts)
+
+    def usage_summary(self) -> dict:
+        usage = self._usage_collector.get_summary()
+        return {
+            "llm_prompt_tokens": usage.llm_prompt_tokens,
+            "llm_completion_tokens": usage.llm_completion_tokens,
+            "llm_total_tokens": usage.llm_prompt_tokens + usage.llm_completion_tokens,
+            "stt_audio_duration_s": round(usage.stt_audio_duration, 2),
+            "tts_characters": usage.tts_characters_count,
+            "tts_audio_duration_s": round(usage.tts_audio_duration, 2),
+        }
+
+    def cost_estimate(self) -> dict:
+        usage = self._usage_collector.get_summary()
+        INPUT_COST_PER_TOKEN = 0.10 / 1_000_000
+        OUTPUT_COST_PER_TOKEN = 0.40 / 1_000_000
+        usd_to_inr = 95.0
+
+        llm_cost = (
+            usage.llm_prompt_tokens * INPUT_COST_PER_TOKEN
+            + usage.llm_completion_tokens * OUTPUT_COST_PER_TOKEN
+        )
+        stt_cost = (usage.stt_audio_duration / 60) * 0.0058
+        try:
+            tts_usd_per_10k = float(os.getenv("METRICS_TTS_USD_PER_10K_CHARS", "0.33").strip() or "0.33")
+        except ValueError:
+            tts_usd_per_10k = 0.33
+        tts_cost = (usage.tts_characters_count / 10000) * tts_usd_per_10k
+        total = llm_cost + stt_cost + tts_cost
+        return {
+            "llm_usd": round(llm_cost, 6),
+            "stt_usd": round(stt_cost, 6),
+            "tts_usd": round(tts_cost, 6),
+            "total_usd": round(total, 6),
+            "total_inr": round(total * usd_to_inr, 4),
         }
 
     def start_turn(self) -> int:
@@ -141,9 +218,15 @@ class MetricsTracker:
             print(str(alert))
 
     def _apply_stt(self, turn: TurnMetrics, metric: metrics.STTMetrics) -> None:
-        turn.stt_ms = metric.duration * _S_TO_MS
-        print(f"\n🎤 STT: {turn.stt_ms:.0f}ms  audio={metric.audio_duration * _S_TO_MS:.0f}ms")
-        self._alert_if_exceeded("STT", turn.stt_ms, self._STT_LIMIT_MS)
+        dur_ms = metric.duration * _S_TO_MS
+        audio_ms = metric.audio_duration * _S_TO_MS
+        if metric.streamed and dur_ms <= 0:
+            print(f"\n🎤 STT: audio batch={audio_ms:.0f}ms (streaming usage)")
+            return
+        turn.stt_ms = dur_ms
+        turn.stt_audio_ms = audio_ms
+        print(f"\n🎤 STT: ASR RTT={dur_ms:.0f}ms  audio={audio_ms:.0f}ms")
+        self._alert_if_exceeded("STT", dur_ms, self._STT_LIMIT_MS)
 
     def _apply_eou(self, turn: TurnMetrics, metric: metrics.EOUMetrics) -> None:
         turn.eou_ms = metric.end_of_utterance_delay * _S_TO_MS
@@ -238,3 +321,36 @@ class MetricsTracker:
         print(f"Max:                     {max(completed_latencies):>10.0f} ms")
         print(f"Avg:                     {sum(completed_latencies) / len(completed_latencies):>10.0f} ms")
         print("─" * 70)
+
+    def summarize_latencies(self) -> dict:
+        """Aggregate min/max/avg per module for E2E reports."""
+        turns = self.turns_with_data()
+        conversational = [t for t in turns if t.llm_ms is not None]
+
+        def _stats(values: list[float]) -> dict:
+            vals = [v for v in values if v is not None and v > 0]
+            if not vals:
+                return {"min_ms": None, "max_ms": None, "avg_ms": None, "samples": 0}
+            return {
+                "min_ms": round(min(vals), 1),
+                "max_ms": round(max(vals), 1),
+                "avg_ms": round(sum(vals) / len(vals), 1),
+                "samples": len(vals),
+            }
+
+        pipeline_vals = []
+        for t in conversational:
+            parts = [t.stt_ms, t.eou_ms, t.llm_ms, t.tts_ms]
+            if t.llm_ms:
+                pipeline_vals.append(sum(v for v in parts if v))
+
+        return {
+            "stt_rtt": _stats([t.stt_ms for t in turns if t.stt_ms]),
+            "eou": _stats([t.eou_ms for t in conversational if t.eou_ms]),
+            "llm_ttft": _stats([t.llm_ttft_ms for t in conversational if t.llm_ttft_ms]),
+            "llm_total": _stats([t.llm_ms for t in conversational if t.llm_ms]),
+            "tts_ttfb": _stats([t.tts_ttfb_ms for t in turns if t.tts_ttfb_ms]),
+            "tts_total": _stats([t.tts_ms for t in turns if t.tts_ms]),
+            "conversational_pipeline": _stats(pipeline_vals),
+            "turn_total": _stats([t.total_ms for t in turns if t.total_ms > 0]),
+        }
